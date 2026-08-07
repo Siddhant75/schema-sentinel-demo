@@ -1,0 +1,11 @@
+version: 2
+models:
+  - name: customer_identity_compat
+    columns:
+      - name: customer_id
+        tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('customer_identity_map')
+                field: customer_id
