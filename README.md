@@ -19,4 +19,4 @@ after the first workflow ends, post-merge verification never claims a live
 catalog update.
 
 Release image:
-`docker.io/sid7899999/schema-sentinel@sha256:5d807d233c956b2aaad201fb88d0bd788e89389c67fbeac0f27dba64d4a07f3e`
+`docker.io/sid7899999/schema-sentinel@sha256:9d9a831b58eb646d1a5822e00860a46f4b7c471f18993828f6a84d1c5549575d`
