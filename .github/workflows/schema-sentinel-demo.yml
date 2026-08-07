@@ -1,0 +1,207 @@
+name: Schema Sentinel controlled evidence loop
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: schema-sentinel-controlled-evidence
+  cancel-in-progress: false
+
+jobs:
+  prove-safety-case:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      IMAGE_REF: ${{ vars.SCHEMA_SENTINEL_IMAGE_REF }}
+      DATAHUB_GMS_URL: http://localhost:8080
+      DATAHUB_ALLOW_ANONYMOUS: "true"
+      DATAHUB_TELEMETRY_ENABLED: "false"
+      DATAHUB_MCP_TRANSPORT: stdio
+      SCHEMA_SENTINEL_SIMULATION_MODE: northstar
+      LOGURU_LEVEL: WARNING
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify immutable release image
+        run: |
+          test -n "$IMAGE_REF"
+          case "$IMAGE_REF" in
+            *@sha256:*) ;;
+            *) echo "::error::SCHEMA_SENTINEL_IMAGE_REF must be an immutable digest reference."; exit 1 ;;
+          esac
+          echo "Using immutable image digest ${IMAGE_REF##*@}"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Reclaim runner disk space for DataHub OSS
+        run: |
+          df -h /
+          sudo rm -rf -- /usr/local/lib/android
+          sudo rm -rf -- /usr/share/dotnet
+          docker system prune --all --force
+          available_kb="$(df --output=avail -k / | tail -n 1 | tr -d ' ')"
+          required_kb=$((25 * 1024 * 1024))
+          if [ "$available_kb" -lt "$required_kb" ]; then
+            echo "::error::DataHub OSS requires at least 25 GiB free before Quickstart."
+            exit 1
+          fi
+
+      - name: Install pinned DataHub CLI
+        run: |
+          python -m pip install --upgrade pip
+          pip install "acryl-datahub==1.6.0.16"
+
+      - name: Start official DataHub OSS
+        run: |
+          quickstart_log="$RUNNER_TEMP/datahub-quickstart.log"
+          if datahub docker quickstart --version v1.6.0 --dump-logs-on-failure > "$quickstart_log" 2>&1; then
+            tail -n 30 "$quickstart_log"
+            exit 0
+          fi
+          echo "::error::DataHub OSS quickstart failed."
+          grep -Ei 'error|exception|caused by|failed|blocked|no space|killed|timeout' \
+            "$quickstart_log" | tail -n 60 | cut -c1-500 || true
+          docker ps -a --format 'table {{.Names}}\t{{.Status}}' || true
+          df -h / || true
+          exit 1
+
+      - name: Wait for GMS
+        run: |
+          for retry in $(seq 1 30); do
+            if curl --fail --silent "$DATAHUB_GMS_URL/health" > /dev/null; then exit 0; fi
+            echo "Waiting for GMS ($retry/30)"
+            sleep 10
+          done
+          echo "::error::DataHub GMS did not become healthy within five minutes."
+          exit 1
+
+      - name: Pull immutable Schema Sentinel image
+        run: docker pull "$IMAGE_REF"
+
+      - name: Seed synthetic Northstar metadata
+        run: |
+          docker run --rm --network host \
+            -e DATAHUB_GMS_URL \
+            -e DATAHUB_ALLOW_ANONYMOUS \
+            -e DATAHUB_TELEMETRY_ENABLED \
+            "$IMAGE_REF" python -m schema_sentinel.datahub_seed
+
+      - name: Prove official stdio MCP evidence
+        run: |
+          mkdir -p "$RUNNER_TEMP/schema-sentinel-evidence"
+          docker run --rm --network host \
+            -v "$PWD:/workspace:ro" \
+            -v "$RUNNER_TEMP/schema-sentinel-evidence:/evidence" \
+            -e DATAHUB_GMS_URL \
+            -e DATAHUB_ALLOW_ANONYMOUS \
+            -e DATAHUB_TELEMETRY_ENABLED \
+            -e DATAHUB_MCP_TRANSPORT \
+            -e LOGURU_LEVEL \
+            "$IMAGE_REF" python /workspace/scripts/wait_for_datahub_evidence.py \
+              --repository "$GITHUB_REPOSITORY" \
+              --output /evidence/live-mcp-preflight.json
+
+      - name: Start Schema Sentinel
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/schema-sentinel-cases"
+          docker run --detach --name schema-sentinel-demo --network host \
+            -v "$RUNNER_TEMP/schema-sentinel-cases:/data/safety-cases" \
+            -e DATAHUB_GMS_URL \
+            -e DATAHUB_ALLOW_ANONYMOUS \
+            -e DATAHUB_TELEMETRY_ENABLED \
+            -e DATAHUB_MCP_TRANSPORT \
+            -e SCHEMA_SENTINEL_SIMULATION_MODE \
+            -e LOGURU_LEVEL \
+            -e GITHUB_TOKEN \
+            -e GITHUB_WRITE_ENABLED=true \
+            -e GITHUB_REPOSITORY_ALLOWLIST="$GITHUB_REPOSITORY" \
+            -e GITHUB_BASE=main \
+            -e SAFETY_CASE_DIR=/data/safety-cases \
+            "$IMAGE_REF"
+          for retry in $(seq 1 30); do
+            if curl --fail --silent http://localhost:8000/openapi.json > /dev/null; then exit 0; fi
+            echo "Waiting for Schema Sentinel ($retry/30)"
+            sleep 2
+          done
+          echo "::error::Schema Sentinel did not become healthy within one minute."
+          exit 1
+
+      - name: Analyze, acknowledge exact hash, and create draft PR
+        id: publish
+        run: |
+          python scripts/run_evidence_loop.py \
+            --repository "$GITHUB_REPOSITORY" \
+            --output-dir "$RUNNER_TEMP/schema-sentinel-evidence" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Verify real draft PR and generated hashes
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.publish.outputs.branch }}
+        run: |
+          git fetch origin "$BRANCH"
+          test "$(git rev-parse FETCH_HEAD)" = "${{ steps.publish.outputs.commit_sha }}"
+          python scripts/verify_published_github.py \
+            --published "$RUNNER_TEMP/schema-sentinel-evidence/published.json" \
+            --output "$RUNNER_TEMP/schema-sentinel-evidence/github-publication.json"
+
+      - name: Verify additive DataHub write-back
+        run: |
+          docker run --rm --network host \
+            -v "$PWD:/workspace:ro" \
+            -v "$RUNNER_TEMP/schema-sentinel-evidence:/evidence" \
+            -e DATAHUB_GMS_URL \
+            -e DATAHUB_ALLOW_ANONYMOUS \
+            "$IMAGE_REF" python /workspace/scripts/verify_datahub_writeback.py \
+              --published /evidence/published.json \
+              --output /evidence/datahub-writeback.json
+
+      - name: Summarize evidence
+        env:
+          PR_URL: ${{ steps.publish.outputs.pr_url }}
+          CASE_HASH: ${{ steps.publish.outputs.case_hash }}
+          COMMIT_SHA: ${{ steps.publish.outputs.commit_sha }}
+        run: |
+          {
+            echo "## Schema Sentinel evidence loop"
+            echo "- Draft PR: $PR_URL"
+            echo "- Safety-case hash: \`$CASE_HASH\`"
+            echo "- Generated commit: \`$COMMIT_SHA\`"
+            echo "- DataHub OSS write-back: verified"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Bounded application diagnostics
+        if: failure()
+        run: docker logs --tail 120 schema-sentinel-demo 2>&1 | cut -c1-500 || true
+
+      - name: Upload judge evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: schema-sentinel-controlled-evidence
+          path: |
+            ${{ runner.temp }}/schema-sentinel-evidence
+            ${{ runner.temp }}/schema-sentinel-cases
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload bounded DataHub diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: datahub-oss-diagnostics
+          path: ${{ runner.temp }}/datahub-quickstart.log
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Stop Schema Sentinel
+        if: always()
+        run: docker rm --force schema-sentinel-demo > /dev/null 2>&1 || true

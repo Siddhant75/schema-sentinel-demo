@@ -1,0 +1,64 @@
+name: Schema Sentinel post-merge watch
+
+on:
+  pull_request:
+    types: [closed]
+  workflow_dispatch:
+    inputs:
+      case_path:
+        description: Path to a committed Schema Sentinel case JSON
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.merged == true && startsWith(github.event.pull_request.head.ref, 'schema-sentinel/'))
+    runs-on: ubuntu-24.04
+    env:
+      IMAGE_REF: ${{ vars.SCHEMA_SENTINEL_IMAGE_REF }}
+      CASE_PATH: ${{ inputs.case_path }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve merged safety case
+        if: github.event_name != 'workflow_dispatch'
+        env:
+          MERGE_COMMIT: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          case_path="$(git diff-tree --no-commit-id --name-only -r -m "$MERGE_COMMIT" -- '.schema-sentinel/cases/*.json' | head -n 1)"
+          echo "CASE_PATH=$case_path" >> "$GITHUB_ENV"
+
+      - name: Verify immutable inputs
+        run: |
+          test -n "$IMAGE_REF"
+          case "$IMAGE_REF" in
+            *@sha256:*) ;;
+            *) echo "::error::SCHEMA_SENTINEL_IMAGE_REF must be an immutable digest reference."; exit 1 ;;
+          esac
+          test -n "$CASE_PATH"
+          test -f "$CASE_PATH"
+
+      - name: Pull immutable release image
+        run: docker pull "$IMAGE_REF"
+
+      - name: Verify immutable safety case
+        run: |
+          docker run --rm \
+            -v "$PWD:/workspace" \
+            "$IMAGE_REF" \
+            python -m schema_sentinel.watch \
+              --case "/workspace/$CASE_PATH" \
+              --receipt /workspace/schema-sentinel-verification-receipt.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: schema-sentinel-verification-receipt
+          path: schema-sentinel-verification-receipt.json
+          retention-days: 30
